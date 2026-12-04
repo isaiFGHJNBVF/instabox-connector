@@ -1,9 +1,10 @@
 require("dotenv").config();
-const { spawn } = require("child_process");
+const { Client } = require("ssh2");
 const http = require("http");
 
+const SSH_HOST = "ssh.instabox.sh";
+const SSH_PORT = 2222;
 const INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
-const COMMAND_TIMEOUT_MS = 15 * 1000; // 15 seconds max per run so interactive shells don't hang
 
 // Collect all env vars named token1, token2, ..., tokenN (case-insensitive)
 function getTokens() {
@@ -19,35 +20,46 @@ function getTokens() {
 
 function triggerInstabox({ key, token }) {
   return new Promise((resolve) => {
-    console.log(`[${new Date().toISOString()}] Triggering ${key}...`);
+    console.log(`[${new Date().toISOString()}] Connecting ${key} (${token})...`);
+    const conn = new Client();
 
-    // Adjust the env var name (e.g. INSTABOX_TOKEN) or CLI args if instabox requires a specific format
-    const child = spawn("npx", ["-y", "instabox@latest", "sh"], {
-      env: { ...process.env, INSTABOX_TOKEN: token, TOKEN: token },
-      stdio: ["pipe", "inherit", "inherit"],
-    });
-
-    // Send "exit" in case it opens an interactive shell
-    child.stdin.write("exit\n");
-    child.stdin.end();
-
-    const timer = setTimeout(() => {
-      console.log(`[${key}] Timed out, closing process.`);
-      child.kill("SIGTERM");
+    const timeout = setTimeout(() => {
+      console.log(`[${key}] Connection timed out.`);
+      conn.end();
       resolve();
-    }, COMMAND_TIMEOUT_MS);
+    }, 15000);
 
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      console.log(`[${key}] Finished with exit code ${code}`);
-      resolve();
-    });
-
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      console.error(`[${key}] Error:`, err.message);
-      resolve();
-    });
+    conn
+      .on("ready", () => {
+        conn.exec("echo keepalive", (err, stream) => {
+          if (err) {
+            console.error(`[${key}] Exec error:`, err.message);
+            clearTimeout(timeout);
+            conn.end();
+            return resolve();
+          }
+          stream
+            .on("close", () => {
+              console.log(`[${key}] Keep-alive succeeded.`);
+              clearTimeout(timeout);
+              conn.end();
+              resolve();
+            })
+            .on("data", () => {}) // consume stdout
+            .stderr.on("data", () => {}); // consume stderr
+        });
+      })
+      .on("error", (err) => {
+        console.error(`[${key}] SSH error:`, err.message);
+        clearTimeout(timeout);
+        resolve();
+      })
+      .connect({
+        host: SSH_HOST,
+        port: SSH_PORT,
+        username: token,
+        readyTimeout: 10000,
+      });
   });
 }
 
